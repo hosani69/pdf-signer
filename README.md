@@ -2,6 +2,10 @@
 
 A simple PDF viewer for **Windows** and **Android** that lets you sign documents.
 
+## Download
+- **Android:** [PDF-Signer.apk](https://github.com/hosani69/pdf-signer/raw/main/download/PDF-Signer.apk) (version 1.0.1). Open it on your phone and tap Install; allow installing from unknown sources if asked.
+- **Windows:** built automatically on every push. Open the **Actions** tab, click the latest *Build apps* run, and download **pdf-signer-windows** (signed-in GitHub users only).
+
 ## What it does
 - **Open PDF**: pick any PDF and scroll through its pages (pinch or Ctrl+scroll to zoom).
 - **Sign**: draw a new signature (finger, pen or mouse; black, blue or red ink), or pick one you saved before.
