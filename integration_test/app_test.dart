@@ -186,10 +186,40 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Delete'), findsOneWidget);
 
-    await t.tap(find.byTooltip('Save signed PDF'));
+    await t.tap(find.byTooltip('Save PDF'));
+    await t.pumpAndSettle();
+    expect(find.text('Smallest file'), findsOneWidget);
+    await _snap(t, '4c_compression');
+    await t.tap(find.widgetWithText(FilledButton, 'Save'));
     await t.pumpAndSettle();
     await t.runAsync(() => Future.delayed(const Duration(seconds: 1)));
+    await t.pumpAndSettle();
     expect(File('${_tmp.path}/agreement_signed.pdf').existsSync(), isTrue);
+    File('${_tmp.path}/agreement_signed.pdf').renameSync('${_tmp.path}/out_standard.pdf');
+
+    // Save again with "Smallest file": pages become images.
+    await t.tap(find.byTooltip('Save PDF'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Smallest file'));
+    await t.pumpAndSettle();
+    await t.tap(find.widgetWithText(FilledButton, 'Save'));
+    await t.pumpAndSettle();
+    await t.runAsync(() => Future.delayed(const Duration(seconds: 3)));
+    await t.pumpAndSettle();
+    final smallest = File('${_tmp.path}/agreement_signed.pdf');
+    expect(smallest.existsSync(), isTrue);
+    final reopened = sf.PdfDocument(inputBytes: smallest.readAsBytesSync());
+    expect(reopened.pages.count, 2);
+    reopened.dispose();
+    expect(find.textContaining('Saved PDF ('), findsOneWidget);
+    await _snap(t, '4d_saved_toast');
+
+    // Menu offers "Set as default PDF viewer".
+    await t.tap(find.byTooltip('More'));
+    await t.pumpAndSettle();
+    expect(find.text('Set as default PDF viewer'), findsOneWidget);
+    await t.tapAt(const Offset(5, 300));
+    await t.pumpAndSettle();
 
     // Saved signature is listed for reuse.
     await t.tap(find.text('Sign'));

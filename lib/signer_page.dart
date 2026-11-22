@@ -1,30 +1,17 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
-import 'package:syncfusion_flutter_pdf/pdf.dart' as sf;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import 'draw_signature_dialog.dart';
+import 'incoming.dart';
+import 'pdf_export.dart';
 import 'signature_store.dart';
-
-/// A signature placed on a page. Position and width are fractions of the
-/// page size (0..1) so they map exactly to the PDF when saving.
-class Placement {
-  Placement({
-    required this.page,
-    required this.png,
-    required this.aspect,
-    required this.x,
-    required this.y,
-    required this.w,
-  });
-  final int page; // 0-based
-  final Uint8List png;
-  final double aspect; // image height / width
-  double x, y, w;
-}
 
 class SignerPage extends StatefulWidget {
   const SignerPage({super.key});
@@ -48,7 +35,23 @@ class _SignerPageState extends State<SignerPage> {
   final _listKey = GlobalKey();
 
   @override
+  void initState() {
+    super.initState();
+    final system = SystemIntegration.instance;
+    // A PDF sent from another app while this one is open.
+    system.onPdf = (pdf) => _loadPdf(pdf.bytes, pdf.name);
+    // A PDF the app was opened with.
+    system
+        .initialPdf()
+        .then((pdf) {
+          if (pdf != null && mounted) _loadPdf(pdf.bytes, pdf.name);
+        })
+        .catchError((_) {});
+  }
+
+  @override
   void dispose() {
+    SystemIntegration.instance.onPdf = null;
     _doc?.dispose();
     _zoom.dispose();
     super.dispose();
@@ -64,21 +67,48 @@ class _SignerPageState extends State<SignerPage> {
       allowedExtensions: ['pdf'],
     );
     if (files.isEmpty) return;
+    final bytes = await files.first.readAsBytes();
+    await _loadPdf(bytes, files.first.name);
+  }
+
+  Future<void> _loadPdf(Uint8List bytes, String name) async {
+    if (_placements.isNotEmpty && _doc != null) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Open another PDF?'),
+          content: Text(
+            'Signatures you placed on $_fileName have not been saved.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Keep working'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Open'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
     setState(() => _busy = true);
     try {
-      final bytes = await files.first.readAsBytes();
       final doc = await PdfDocument.openData(
         Uint8List.fromList(bytes),
-        sourceName: files.first.name,
+        sourceName: name,
       );
       _doc?.dispose();
       setState(() {
         _doc = doc;
         _pdfBytes = bytes;
-        _fileName = files.first.name;
+        _fileName = name;
         _placements.clear();
         _pending = null;
         _selected = null;
+        _zoom.value = Matrix4.identity();
       });
     } catch (e) {
       _toast('Could not open this PDF: $e');
@@ -128,46 +158,91 @@ class _SignerPageState extends State<SignerPage> {
     });
   }
 
-  Future<void> _save() async {
+  String get _outName {
+    final base = _fileName.toLowerCase().endsWith('.pdf')
+        ? _fileName.substring(0, _fileName.length - 4)
+        : _fileName;
+    return _placements.isEmpty ? '$base.pdf' : '${base}_signed.pdf';
+  }
+
+  /// Saves (or shares) the PDF with signatures, after asking how much to compress it.
+  Future<void> _export({required bool share}) async {
     final bytes = _pdfBytes;
     if (bytes == null) return;
-    if (_placements.isEmpty) {
-      _toast('Add a signature first.');
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _selected = null;
-    });
+    setState(() => _selected = null);
+    final compression = await showModalBottomSheet<Compression>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) =>
+          CompressionSheet(share: share, originalSize: bytes.length),
+    );
+    if (compression == null) return;
+    setState(() => _busy = true);
     try {
-      final out = sf.PdfDocument(inputBytes: bytes);
-      for (final p in _placements) {
-        final page = out.pages[p.page];
-        final size = page.getClientSize();
-        final w = p.w * size.width;
-        // Keep the image's own aspect ratio in PDF points.
-        final h = w * p.aspect;
-        page.graphics.drawImage(
-          sf.PdfBitmap(p.png),
-          Rect.fromLTWH(p.x * size.width, p.y * size.height, w, h),
+      final out = await exportPdf(bytes, _placements, compression);
+      final sizeNote =
+          '${formatSize(out.length)}, original ${formatSize(bytes.length)}';
+      if (share) {
+        final dir = await getTemporaryDirectory();
+        final file = File('${dir.path}${Platform.pathSeparator}$_outName');
+        await file.writeAsBytes(out, flush: true);
+        await SharePlus.instance.share(
+          ShareParams(
+            files: [
+              XFile(file.path, mimeType: 'application/pdf', name: _outName),
+            ],
+            subject: _outName,
+          ),
         );
+      } else {
+        final uri = await FilePicker.saveFile(
+          dialogTitle: 'Save PDF',
+          fileName: _outName,
+          bytes: out,
+          mimeType: 'application/pdf',
+        );
+        if (uri != null) _toast('Saved PDF ($sizeNote).');
       }
-      final saved = Uint8List.fromList(await out.save());
-      out.dispose();
-      final base = _fileName.toLowerCase().endsWith('.pdf')
-          ? _fileName.substring(0, _fileName.length - 4)
-          : _fileName;
-      final uri = await FilePicker.saveFile(
-        dialogTitle: 'Save signed PDF',
-        fileName: '${base}_signed.pdf',
-        bytes: saved,
-        mimeType: 'application/pdf',
-      );
-      if (uri != null) _toast('Saved signed PDF.');
     } catch (e) {
-      _toast('Could not save: $e');
+      _toast(share ? 'Could not share: $e' : 'Could not save: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _setAsDefault() async {
+    final android = Platform.isAndroid;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Set as default PDF viewer'),
+        content: Text(
+          android
+              ? 'Android opens its settings. Choose Default apps (or Opening links / Open by default), '
+                    'then pick PDF Signer for PDF files.\n\n'
+                    'Tip: when you open a PDF from Files, WhatsApp or email, you can also choose PDF Signer and tap "Always".'
+              : 'Windows opens its Default apps settings. Choose PDF Signer, then set it for .pdf files.\n\n'
+                    'Tip: you can also right-click a PDF, choose Open with, then Choose another app, '
+                    'pick PDF Signer and tick "Always use this app".',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Open settings'),
+          ),
+        ],
+      ),
+    );
+    if (go != true) return;
+    try {
+      await SystemIntegration.instance.openDefaultAppSettings();
+    } catch (e) {
+      _toast('Could not open settings: $e');
     }
   }
 
@@ -186,23 +261,50 @@ class _SignerPageState extends State<SignerPage> {
             icon: const Icon(Icons.folder_open),
             onPressed: _busy ? null : _openPdf,
           ),
-          IconButton(
-            tooltip: 'My signatures',
-            icon: const Icon(Icons.draw_outlined),
-            onPressed: () => showModalBottomSheet<void>(
-              context: context,
-              isScrollControlled: true,
-              showDragHandle: true,
-              builder: (_) => SignaturePicker(store: _store, manageOnly: true),
-            ),
-          ),
-          if (doc != null)
+          if (doc != null) ...[
             IconButton(
-              tooltip: 'Save signed PDF',
-              icon: const Icon(Icons.save_alt),
-              onPressed: _busy ? null : _save,
+              tooltip: 'Share PDF',
+              icon: const Icon(Icons.share),
+              onPressed: _busy ? null : () => _export(share: true),
             ),
-          const SizedBox(width: 4),
+            IconButton(
+              tooltip: 'Save PDF',
+              icon: const Icon(Icons.save_alt),
+              onPressed: _busy ? null : () => _export(share: false),
+            ),
+          ],
+          PopupMenuButton<String>(
+            tooltip: 'More',
+            onSelected: (v) {
+              if (v == 'sigs') {
+                showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  showDragHandle: true,
+                  builder: (_) =>
+                      SignaturePicker(store: _store, manageOnly: true),
+                );
+              } else if (v == 'default') {
+                _setAsDefault();
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'sigs',
+                child: ListTile(
+                  leading: Icon(Icons.draw_outlined),
+                  title: Text('My signatures'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'default',
+                child: ListTile(
+                  leading: Icon(Icons.verified_outlined),
+                  title: Text('Set as default PDF viewer'),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
       floatingActionButton: doc == null || _selected != null
@@ -715,6 +817,75 @@ class _SignaturePickerState extends State<SignaturePicker> {
                   },
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Asks how much to compress the PDF before saving or sharing.
+class CompressionSheet extends StatefulWidget {
+  const CompressionSheet({
+    super.key,
+    required this.share,
+    required this.originalSize,
+  });
+  final bool share;
+  final int originalSize;
+
+  @override
+  State<CompressionSheet> createState() => _CompressionSheetState();
+}
+
+class _CompressionSheetState extends State<CompressionSheet> {
+  Compression _choice = Compression.standard;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                widget.share ? 'Share PDF' : 'Save PDF',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Text(
+                'File size now: ${formatSize(widget.originalSize)}. Choose compression:',
+              ),
+            ),
+            RadioGroup<Compression>(
+              groupValue: _choice,
+              onChanged: (v) => setState(() => _choice = v ?? _choice),
+              child: Column(
+                children: [
+                  for (final c in Compression.values)
+                    RadioListTile<Compression>(
+                      value: c,
+                      title: Text(c.label),
+                      subtitle: Text(c.description),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: FilledButton.icon(
+                onPressed: () => Navigator.pop(context, _choice),
+                icon: Icon(widget.share ? Icons.share : Icons.save_alt),
+                label: Text(widget.share ? 'Share' : 'Save'),
+              ),
+            ),
           ],
         ),
       ),

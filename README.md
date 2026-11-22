@@ -3,7 +3,7 @@
 A simple PDF viewer for **Windows** and **Android** that lets you sign documents.
 
 ## Download
-- **Android:** [PDF-Signer.apk](https://github.com/hosani69/pdf-signer/raw/main/download/PDF-Signer.apk) (version 1.0.1). Open it on your phone and tap Install; allow installing from unknown sources if asked.
+- **Android:** [PDF-Signer.apk](https://github.com/hosani69/pdf-signer/raw/main/download/PDF-Signer.apk) (version 1.1.0). Open it on your phone and tap Install; allow installing from unknown sources if asked.
 - **Windows:** built automatically on every push. Open the **Actions** tab, click the latest *Build apps* run, and download **pdf-signer-windows** (signed-in GitHub users only).
 
 ## What it does
@@ -12,7 +12,9 @@ A simple PDF viewer for **Windows** and **Android** that lets you sign documents
 - **Load from image**: import an existing signature picture (PNG or JPG, a transparent PNG looks best).
 - Saved signatures are kept on the device and listed every time you sign. Delete them from **My signatures**.
 - **Place it**: after choosing a signature, tap the spot on the page. Drag to move, use the blue corner to resize, the red × to remove. You can add several signatures on any pages.
-- **Save signed PDF**: writes a new file named `<original>_signed.pdf` where you choose. The original file is not changed.
+- **Save** or **Share**: choose a compression level first (Original, Compressed, Small file 150 DPI, Smallest file 100 DPI), then save a new `<original>_signed.pdf` or send it through the system share sheet (WhatsApp, email, Drive...). The original file is not changed.
+- **Open from other apps**: on Android, PDF Signer appears in "Open with" and in the Share menu for PDFs. On Windows, double-clicking a PDF opens it once PDF Signer is the default app.
+- **Set as default PDF viewer**: in the ⋮ menu. Opens the system Default apps settings (on Windows it registers the app for .pdf files first).
 
 ## Build it yourself
 1. Install Flutter (stable, 3.50 or newer): https://docs.flutter.dev/get-started/install
