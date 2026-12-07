@@ -6,7 +6,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart' show FlutterSecureStorage;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart'
+    show FlutterSecureStorage;
 import 'package:pdf_signer/main.dart' as app;
 import 'package:pdfrx/pdfrx.dart' show PdfViewer;
 import 'package:signature/signature.dart';
@@ -293,12 +294,16 @@ void main() {
     await _wait(t, 2000);
     expect(find.text('locked.pdf'), findsOneWidget);
     expect(find.textContaining('Password saved'), findsOneWidget);
+    await _wait(t, 4500); // let the toast go
 
     picker.queue.add([locked]);
     await t.tap(find.byTooltip('Open PDF'));
     await _wait(t, 2000);
     expect(find.text('Password needed'), findsNothing);
-    expect(find.text('Unlocked with your saved password.'), findsOneWidget);
+    expect(
+      find.text('Unlocked with saved password "locked.pdf".'),
+      findsOneWidget,
+    );
     await _snap(t, '6b_unlocked');
 
     // Sign and save the protected file: it needs the password internally.
@@ -308,16 +313,75 @@ void main() {
     await _wait(t, 1500);
     expect(find.textContaining('Saved PDF ('), findsOneWidget);
 
-    // Saved passwords list, forget it, then it asks again.
+    // A different locked file with the same password opens without asking.
+    final other = await _makePdf(
+      'statement.pdf',
+      password: 'open-sesame',
+      pages: 1,
+    );
+    picker.queue.add([other]);
+    await t.tap(find.byTooltip('Open PDF'));
+    await _wait(t, 2000);
+    expect(find.text('Password needed'), findsNothing);
+    expect(find.text('statement.pdf'), findsOneWidget);
+
+    // Password manager: add one by hand, then a file locked with it opens.
     await t.tap(find.byTooltip('More'));
     await t.pumpAndSettle();
-    await t.tap(find.text('Saved passwords'));
+    await t.tap(find.text('Password manager'));
     await _wait(t, 500);
-    expect(find.text('locked.pdf'), findsNWidgets(2)); // title bar + list
-    await _snap(t, '7_saved_passwords');
-    await t.tap(find.byTooltip('Forget this password'));
+    expect(find.text('locked.pdf'), findsOneWidget);
+    await t.tap(find.text('Add password'));
+    await t.pumpAndSettle();
+    await t.enterText(
+      find.widgetWithText(TextField, 'Name (optional)'),
+      'Bank statements',
+    );
+    await t.enterText(find.widgetWithText(TextField, 'Password'), 'bank-1234');
+    await t.tap(find.widgetWithText(FilledButton, 'Save'));
     await _wait(t, 500);
-    expect(find.textContaining('No saved passwords'), findsOneWidget);
+    expect(find.text('Bank statements'), findsOneWidget);
+    await t.tap(find.byTooltip('Show password').first);
+    await t.pumpAndSettle();
+    await _snap(t, '7_password_manager');
+    await t.tapAt(const Offset(5, 100));
+    await t.pumpAndSettle();
+
+    final bank = await _makePdf('bank.pdf', password: 'bank-1234', pages: 1);
+    picker.queue.add([bank]);
+    await t.tap(find.byTooltip('Open PDF'));
+    await _wait(t, 2000);
+    expect(find.text('Password needed'), findsNothing);
+    expect(
+      find.text('Unlocked with saved password "Bank statements".'),
+      findsOneWidget,
+    );
+
+    // A file none of them opens: asks, saying the saved ones were tried.
+    final unknown = await _makePdf('new.pdf', password: 'zzz', pages: 1);
+    picker.queue.add([unknown]);
+    await t.tap(find.byTooltip('Open PDF'));
+    await _wait(t, 1000);
+    expect(find.text('Password needed'), findsOneWidget);
+    expect(
+      find.text('None of your 2 saved passwords opened it.'),
+      findsOneWidget,
+    );
+    await _snap(t, '7b_prompt_after_saved');
+    await t.tap(find.text('Cancel'));
+    await _wait(t, 800);
+    expect(find.textContaining('This PDF is locked'), findsOneWidget);
+
+    // Remove all: the locked file asks again.
+    await t.tap(find.byTooltip('More'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Password manager'));
+    await _wait(t, 500);
+    await t.tap(find.text('Remove all'));
+    await t.pumpAndSettle();
+    await t.tap(find.widgetWithText(FilledButton, 'Remove all'));
+    await _wait(t, 500);
+    expect(find.textContaining('No saved passwords yet'), findsOneWidget);
     await t.tapAt(const Offset(5, 100));
     await t.pumpAndSettle();
 
@@ -327,6 +391,5 @@ void main() {
     expect(find.text('Password needed'), findsOneWidget);
     await t.tap(find.text('Cancel'));
     await _wait(t, 800);
-    expect(find.textContaining('This PDF is locked'), findsOneWidget);
   });
 }
