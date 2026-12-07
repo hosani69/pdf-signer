@@ -61,9 +61,12 @@ enum Compression {
 Future<Uint8List> exportPdf(
   Uint8List original,
   List<Placement> placements,
-  Compression compression,
-) async {
-  final doc = sf.PdfDocument(inputBytes: original);
+  Compression compression, {
+  String? password,
+}) async {
+  // A protected PDF needs its password to be edited; the saved file keeps
+  // the same protection (except image-only files, which are new PDFs).
+  final doc = sf.PdfDocument(inputBytes: original, password: password);
   for (final p in placements) {
     final page = doc.pages[p.page];
     final size = page.getClientSize();
@@ -90,12 +93,26 @@ Future<Uint8List> exportPdf(
         ? original
         : signed;
   }
-  return _rasterize(signed, compression.dpi!, compression.jpegQuality!);
+  return _rasterize(
+    signed,
+    compression.dpi!,
+    compression.jpegQuality!,
+    password,
+  );
 }
 
 /// Re-creates the PDF with each page as a JPEG image.
-Future<Uint8List> _rasterize(Uint8List pdf, int dpi, int quality) async {
-  final src = await rx.PdfDocument.openData(pdf, sourceName: 'export');
+Future<Uint8List> _rasterize(
+  Uint8List pdf,
+  int dpi,
+  int quality,
+  String? password,
+) async {
+  final src = await rx.PdfDocument.openData(
+    pdf,
+    sourceName: 'export',
+    passwordProvider: password == null ? null : () => password,
+  );
   final out = sf.PdfDocument();
   try {
     for (final page in src.pages) {
@@ -116,6 +133,10 @@ Future<Uint8List> _rasterize(Uint8List pdf, int dpi, int quality) async {
 
       final section = out.sections!.add();
       section.pageSettings.size = Size(page.width, page.height);
+      // Without this, landscape sizes are turned to portrait.
+      section.pageSettings.orientation = page.width > page.height
+          ? sf.PdfPageOrientation.landscape
+          : sf.PdfPageOrientation.portrait;
       section.pageSettings.margins.all = 0;
       final newPage = section.pages.add();
       newPage.graphics.drawImage(
