@@ -5,8 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'convert.dart';
 import 'password_store.dart';
 
-/// Lists the PDF passwords remembered on this device, with buttons to forget
-/// one or all of them.
+/// The password manager: every password here is tried automatically on any
+/// locked PDF before the app asks. Add, rename, change, show or remove them.
 class SavedPasswordsSheet extends StatefulWidget {
   const SavedPasswordsSheet({super.key, required this.store});
   final PasswordStore store;
@@ -17,6 +17,7 @@ class SavedPasswordsSheet extends StatefulWidget {
 
 class _SavedPasswordsSheetState extends State<SavedPasswordsSheet> {
   List<SavedPassword>? _items;
+  final _shown = <String>{}; // keys whose password is visible
 
   @override
   void initState() {
@@ -29,13 +30,107 @@ class _SavedPasswordsSheetState extends State<SavedPasswordsSheet> {
     if (mounted) setState(() => _items = items);
   }
 
+  void _toast(String msg) => ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(msg)));
+
+  /// Dialog to add a password, or edit [existing].
+  Future<void> _edit([SavedPassword? existing]) async {
+    final label = TextEditingController(text: existing?.label ?? '');
+    final password = TextEditingController(text: existing?.password ?? '');
+    var hidden = existing == null;
+    final result = await showDialog<(String, String)>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setDialog) {
+          void submit() {
+            if (password.text.isEmpty) return;
+            Navigator.pop(c, (label.text, password.text));
+          }
+
+          return AlertDialog(
+            title: Text(existing == null ? 'Add password' : 'Edit password'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: label,
+                  autofocus: existing == null,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: const InputDecoration(
+                    labelText: 'Name (optional)',
+                    hintText: 'e.g. Bank statements',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: password,
+                  obscureText: hidden,
+                  onSubmitted: (_) => submit(),
+                  decoration: InputDecoration(
+                    labelText: 'Password',
+                    border: const OutlineInputBorder(),
+                    suffixIcon: IconButton(
+                      tooltip: hidden ? 'Show password' : 'Hide password',
+                      icon: Icon(
+                        hidden ? Icons.visibility : Icons.visibility_off,
+                      ),
+                      onPressed: () => setDialog(() => hidden = !hidden),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('Save')),
+            ],
+          );
+        },
+      ),
+    );
+    if (result == null) return;
+    final (name, pw) = result;
+    if (existing == null) {
+      final added = await widget.store.add(name, pw);
+      if (!added) _toast('That password is already saved.');
+    } else {
+      await widget.store.update(existing, label: name, password: pw);
+    }
+    _reload();
+  }
+
+  Future<void> _delete(SavedPassword p) async {
+    await widget.store.forget(p.key);
+    await _reload();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('Removed "${p.label}".'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () async {
+              await widget.store.update(p);
+              _reload();
+            },
+          ),
+        ),
+      );
+  }
+
   Future<void> _forgetAll() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
-        title: const Text('Forget all saved passwords?'),
+        title: const Text('Remove all saved passwords?'),
         content: const Text(
-          'Protected PDFs will ask for their password again next time.',
+          'Protected PDFs will ask for their password again.',
         ),
         actions: [
           TextButton(
@@ -44,7 +139,7 @@ class _SavedPasswordsSheetState extends State<SavedPasswordsSheet> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(c, true),
-            child: const Text('Forget all'),
+            child: const Text('Remove all'),
           ),
         ],
       ),
@@ -54,42 +149,47 @@ class _SavedPasswordsSheetState extends State<SavedPasswordsSheet> {
     _reload();
   }
 
-  static String _date(DateTime d) {
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', //
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-    ];
-    return '${d.day} ${months[d.month - 1]} ${d.year}';
-  }
-
   @override
   Widget build(BuildContext context) {
     final items = _items;
+    final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        padding: EdgeInsets.fromLTRB(
+          16,
+          0,
+          16,
+          16 + MediaQuery.of(context).viewInsets.bottom,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              'Saved passwords',
+              'Password manager',
               style: Theme.of(context).textTheme.titleLarge,
             ),
             const SizedBox(height: 4),
             const Text(
-              'Protected PDFs listed here open without asking. Passwords are '
-              'stored encrypted on this device only.',
+              'When you open a locked PDF, every password here is tried '
+              'automatically before you are asked. Stored encrypted on this '
+              'device only.',
             ),
             const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _edit,
+              icon: const Icon(Icons.add),
+              label: const Text('Add password'),
+            ),
+            const SizedBox(height: 8),
             if (items == null)
               const Center(child: CircularProgressIndicator())
             else if (items.isEmpty)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 24),
                 child: Text(
-                  'No saved passwords. When you open a protected PDF, tick '
-                  '"Remember password" to save it.',
+                  'No saved passwords yet. Add one here, or tick "Remember '
+                  'password" when a locked PDF asks for one.',
                   textAlign: TextAlign.center,
                 ),
               )
@@ -103,29 +203,59 @@ class _SavedPasswordsSheetState extends State<SavedPasswordsSheet> {
                   children: [
                     for (final p in items)
                       ListTile(
-                        leading: const Icon(Icons.lock_outline),
-                        title: Text(
-                          p.fileName,
-                          overflow: TextOverflow.ellipsis,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          p.manual ? Icons.key_outlined : Icons.lock_outline,
                         ),
-                        subtitle: Text('Saved ${_date(p.savedAt)}'),
-                        trailing: IconButton(
-                          tooltip: 'Forget this password',
-                          icon: const Icon(Icons.delete_outline),
-                          onPressed: () async {
-                            await widget.store.forget(p.key);
-                            _reload();
-                          },
+                        title: Text(p.label, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                          _shown.contains(p.key)
+                              ? p.password
+                              : '•' * p.password.length.clamp(6, 12),
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        onTap: () => _edit(p),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: _shown.contains(p.key)
+                                  ? 'Hide password'
+                                  : 'Show password',
+                              icon: Icon(
+                                _shown.contains(p.key)
+                                    ? Icons.visibility_off
+                                    : Icons.visibility,
+                              ),
+                              onPressed: () => setState(
+                                () => _shown.contains(p.key)
+                                    ? _shown.remove(p.key)
+                                    : _shown.add(p.key),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Remove password',
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: () => _delete(p),
+                            ),
+                          ],
                         ),
                       ),
                   ],
                 ),
               ),
+              Text(
+                'Tap a password to rename or change it.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
               const SizedBox(height: 8),
               OutlinedButton.icon(
                 onPressed: _forgetAll,
                 icon: const Icon(Icons.delete_sweep_outlined),
-                label: const Text('Forget all'),
+                label: const Text('Remove all'),
               ),
             ],
           ],

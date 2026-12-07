@@ -3,13 +3,13 @@
 A simple PDF viewer for **Windows** and **Android** that lets you sign documents.
 
 ## Download
-- **Android:** [PDF-Signer.apk](https://github.com/hosani69/pdf-signer/raw/main/download/PDF-Signer.apk) (version 1.2.0). Open it on your phone and tap Install; allow installing from unknown sources if asked. Coming from version 1.1.0 or older? Uninstall the old app first: 1.2.0 is signed with a new key, so Android refuses to install it over the old one (re-draw or re-load your saved signatures afterwards).
+- **Android:** [PDF-Signer.apk](https://github.com/hosani69/pdf-signer/raw/main/download/PDF-Signer.apk) (version 1.2.1). Open it on your phone and tap Install; allow installing from unknown sources if asked. Coming from version 1.1.0 or older? Uninstall the old app first: 1.2.0 is signed with a new key, so Android refuses to install it over the old one (re-draw or re-load your saved signatures afterwards).
 - **Windows:** built automatically on every push. Open the **Actions** tab, click the latest *Build apps* run, and download **pdf-signer-windows** (signed-in GitHub users only).
 
 ## What it does
 - **Open PDF**: pick any PDF and scroll through its pages.
 - **Zoom and scroll**: smooth pinch zoom (pages re-render sharply at any zoom), double-tap to zoom in and double-tap again to fit the width, the − / % / + buttons at the bottom left (tap the % to fit the width), Ctrl+scroll on Windows. Pan freely when zoomed in. Drag the page tab on the right edge to jump through long documents, or tap "Page 3 of 12" at the top to go to a page.
-- **Password-protected PDFs**: enter the password once and tick "Remember password on this device"; next time the file opens straight away. Passwords are stored encrypted (Android Keystore / Windows DPAPI) and tied to the file's contents, so a renamed copy still opens. See or forget them in **⋮ → Saved passwords**. Signing and saving a protected PDF keeps its password.
+- **Password-protected PDFs and the password manager**: when you open a locked PDF, every saved password is tried automatically first (the one saved for that file, then the rest, most recently used first). You are only asked if none of them works; tick "Remember password on this device" and that password joins the list. In **⋮ → Password manager** you can add passwords by hand (for example a bank's statement password, with a name), show, rename or change them, and remove one (with Undo) or all. Passwords are stored encrypted (Android Keystore / Windows DPAPI). Signing and saving a protected PDF keeps its password.
 - **Sign**: draw a new signature (finger, pen or mouse; black, blue or red ink), or pick one you saved before.
 - **Load from image**: import an existing signature picture (PNG or JPG, a transparent PNG looks best).
 - Saved signatures are kept on the device and listed every time you sign. Delete them from **My signatures**.
