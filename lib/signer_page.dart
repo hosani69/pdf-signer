@@ -8,9 +8,12 @@ import 'package:pdfrx/pdfrx.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'convert.dart';
 import 'draw_signature_dialog.dart';
 import 'incoming.dart';
+import 'password_store.dart';
 import 'pdf_export.dart';
+import 'sheets.dart';
 import 'signature_store.dart';
 
 class SignerPage extends StatefulWidget {
@@ -22,17 +25,20 @@ class SignerPage extends StatefulWidget {
 
 class _SignerPageState extends State<SignerPage> {
   final _store = SignatureStore();
+  final _passwords = PasswordStore();
   PdfDocument? _doc;
+  PdfDocumentRef? _docRef;
+  String? _password; // password of the open PDF, if it is protected
   Uint8List? _pdfBytes;
   String _fileName = '';
   final List<Placement> _placements = [];
   Uint8List? _pending; // signature waiting to be placed with a tap
   double _pendingAspect = 0.4;
   bool _busy = false;
+  double? _progress; // 0..1 while converting, shown in the top bar
   Placement? _selected; // signature currently being edited
   double _pinchStartW = 0;
-  final _zoom = TransformationController();
-  final _listKey = GlobalKey();
+  final _viewer = PdfViewerController();
 
   @override
   void initState() {
@@ -53,7 +59,6 @@ class _SignerPageState extends State<SignerPage> {
   void dispose() {
     SystemIntegration.instance.onPdf = null;
     _doc?.dispose();
-    _zoom.dispose();
     super.dispose();
   }
 
@@ -96,25 +101,139 @@ class _SignerPageState extends State<SignerPage> {
     }
     setState(() => _busy = true);
     try {
+      final fingerprint = await PasswordStore.fingerprint(bytes);
+      final saved = await _passwords.read(fingerprint);
+      String? tried; // last password given to the PDF
+      var usedSaved = false, asked = false, remember = false;
       final doc = await PdfDocument.openData(
         Uint8List.fromList(bytes),
-        sourceName: name,
+        // Unique per load, so the viewer never mixes up two files.
+        sourceName: '$name#${DateTime.now().microsecondsSinceEpoch}',
+        // Called only for protected PDFs: first the saved password, then ask.
+        passwordProvider: () async {
+          if (saved != null && !usedSaved) {
+            usedSaved = true;
+            return tried = saved;
+          }
+          if (mounted) setState(() => _busy = false);
+          final answer = await _askPassword(
+            name,
+            wrong: tried != null,
+            savedFailed: usedSaved && !asked,
+          );
+          if (answer == null) return null;
+          if (mounted) setState(() => _busy = true);
+          asked = true;
+          remember = answer.remember;
+          return tried = answer.password;
+        },
       );
-      _doc?.dispose();
+      String? note;
+      if (asked) {
+        if (remember) {
+          await _passwords.save(fingerprint, name, tried!);
+          note = 'Password saved. This PDF will open without asking next time.';
+        } else if (saved != null) {
+          // The saved password no longer works.
+          await _passwords.forget(fingerprint);
+        }
+      } else if (usedSaved) {
+        note = 'Unlocked with your saved password.';
+      }
+      final old = _doc;
       setState(() {
         _doc = doc;
+        _docRef = PdfDocumentRefDirect(doc, autoDispose: false);
+        _password = tried;
         _pdfBytes = bytes;
         _fileName = name;
         _placements.clear();
         _pending = null;
         _selected = null;
-        _zoom.value = Matrix4.identity();
       });
+      // Dispose the previous file once the viewer has let go of it.
+      WidgetsBinding.instance.addPostFrameCallback((_) => old?.dispose());
+      if (note != null) _toast(note);
+    } on PdfPasswordException {
+      _toast('This PDF is locked. Enter its password to open it.');
     } catch (e) {
       _toast('Could not open this PDF: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Asks for the password of a protected PDF.
+  Future<({String password, bool remember})?> _askPassword(
+    String name, {
+    required bool wrong,
+    required bool savedFailed,
+  }) {
+    final text = TextEditingController();
+    var remember = true;
+    var hidden = true;
+    return showDialog<({String password, bool remember})>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setDialog) {
+          void submit() =>
+              Navigator.pop(c, (password: text.text, remember: remember));
+          return AlertDialog(
+            icon: const Icon(Icons.lock_outline),
+            title: const Text('Password needed'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('"$name" is protected. Enter its password to open it.'),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: text,
+                  autofocus: true,
+                  obscureText: hidden,
+                  onSubmitted: (_) => submit(),
+                  decoration: InputDecoration(
+                    labelText: 'Password',
+                    border: const OutlineInputBorder(),
+                    errorText: savedFailed
+                        ? 'The saved password did not work.'
+                        : wrong
+                        ? 'Wrong password, try again.'
+                        : null,
+                    suffixIcon: IconButton(
+                      tooltip: hidden ? 'Show password' : 'Hide password',
+                      icon: Icon(
+                        hidden ? Icons.visibility : Icons.visibility_off,
+                      ),
+                      onPressed: () => setDialog(() => hidden = !hidden),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  value: remember,
+                  onChanged: (v) => setDialog(() => remember = v ?? false),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('Remember password on this device'),
+                  subtitle: const Text(
+                    'Stored encrypted. Remove it any time from Saved passwords.',
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('Unlock')),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _chooseSignature() async {
@@ -135,7 +254,9 @@ class _SignerPageState extends State<SignerPage> {
     _toast('Tap on a page where the signature should go.');
   }
 
-  void _placeAt(int pageIndex, Offset local, Size pageSize) {
+  /// Places the pending signature centred on ([fx], [fy]), given as fractions
+  /// of the page size.
+  void _placeAt(int pageIndex, double fx, double fy, Size pageSize) {
     final png = _pending;
     if (png == null) return;
     const w = 0.3;
@@ -146,11 +267,8 @@ class _SignerPageState extends State<SignerPage> {
           page: pageIndex,
           png: png,
           aspect: _pendingAspect,
-          x: (local.dx / pageSize.width - w / 2).clamp(0.0, 1.0 - w),
-          y: (local.dy / pageSize.height - h / 2).clamp(
-            0.0,
-            (1.0 - h).clamp(0.0, 1.0),
-          ),
+          x: (fx - w / 2).clamp(0.0, 1.0 - w),
+          y: (fy - h / 2).clamp(0.0, (1.0 - h).clamp(0.0, 1.0)),
           w: w,
         ),
       );
@@ -180,7 +298,12 @@ class _SignerPageState extends State<SignerPage> {
     if (compression == null) return;
     setState(() => _busy = true);
     try {
-      final out = await exportPdf(bytes, _placements, compression);
+      final out = await exportPdf(
+        bytes,
+        _placements,
+        compression,
+        password: _password,
+      );
       final sizeNote =
           '${formatSize(out.length)}, original ${formatSize(bytes.length)}';
       if (share) {
@@ -249,6 +372,7 @@ class _SignerPageState extends State<SignerPage> {
   @override
   Widget build(BuildContext context) {
     final doc = _doc;
+    final ref = _docRef;
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -275,17 +399,30 @@ class _SignerPageState extends State<SignerPage> {
           ],
           PopupMenuButton<String>(
             tooltip: 'More',
+            enabled: !_busy,
             onSelected: (v) {
-              if (v == 'sigs') {
-                showModalBottomSheet<void>(
-                  context: context,
-                  isScrollControlled: true,
-                  showDragHandle: true,
-                  builder: (_) =>
-                      SignaturePicker(store: _store, manageOnly: true),
-                );
-              } else if (v == 'default') {
-                _setAsDefault();
+              switch (v) {
+                case 'sigs':
+                  showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    showDragHandle: true,
+                    builder: (_) =>
+                        SignaturePicker(store: _store, manageOnly: true),
+                  );
+                case 'img2pdf':
+                  _imagesToPdf();
+                case 'pdf2img':
+                  _pdfToImages();
+                case 'passwords':
+                  showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    showDragHandle: true,
+                    builder: (_) => SavedPasswordsSheet(store: _passwords),
+                  );
+                case 'default':
+                  _setAsDefault();
               }
             },
             itemBuilder: (_) => const [
@@ -294,6 +431,29 @@ class _SignerPageState extends State<SignerPage> {
                 child: ListTile(
                   leading: Icon(Icons.draw_outlined),
                   title: Text('My signatures'),
+                ),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'img2pdf',
+                child: ListTile(
+                  leading: Icon(Icons.add_photo_alternate_outlined),
+                  title: Text('Images to PDF'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'pdf2img',
+                child: ListTile(
+                  leading: Icon(Icons.photo_library_outlined),
+                  title: Text('PDF to images'),
+                ),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'passwords',
+                child: ListTile(
+                  leading: Icon(Icons.key_outlined),
+                  title: Text('Saved passwords'),
                 ),
               ),
               PopupMenuItem(
@@ -310,112 +470,436 @@ class _SignerPageState extends State<SignerPage> {
       floatingActionButton: doc == null || _selected != null
           ? null
           : FloatingActionButton.extended(
-              onPressed: _chooseSignature,
+              onPressed: _busy ? null : _chooseSignature,
               icon: const Icon(Icons.gesture),
               label: Text(_pending == null ? 'Sign' : 'Tap a page…'),
             ),
       bottomNavigationBar: _selected == null ? null : _editBar(_selected!),
       body: Stack(
         children: [
-          if (doc == null) _emptyState() else _pages(doc),
-          if (_busy) const LinearProgressIndicator(),
+          if (doc == null || ref == null) _emptyState() else _pages(ref),
+          if (doc != null && _selected == null) ...[
+            Positioned(left: 12, bottom: 16, child: _zoomBar()),
+            Positioned(top: 8, left: 0, right: 0, child: _pageChip(doc)),
+          ],
+          if (_busy) LinearProgressIndicator(value: _progress),
         ],
       ),
     );
   }
 
   Widget _emptyState() => Center(
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(
-          Icons.picture_as_pdf_outlined,
-          size: 72,
-          color: Theme.of(context).colorScheme.primary,
-        ),
-        const SizedBox(height: 16),
-        const Text('Open a PDF to view and sign it.'),
-        const SizedBox(height: 16),
-        FilledButton.icon(
-          onPressed: _openPdf,
-          icon: const Icon(Icons.folder_open),
-          label: const Text('Open PDF'),
-        ),
-      ],
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.picture_as_pdf_outlined,
+            size: 72,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+          const SizedBox(height: 16),
+          const Text('Open a PDF to view and sign it.'),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: _busy ? null : _openPdf,
+            icon: const Icon(Icons.folder_open),
+            label: const Text('Open PDF'),
+          ),
+          const SizedBox(height: 8),
+          TextButton.icon(
+            onPressed: _busy ? null : _imagesToPdf,
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+            label: const Text('Make a PDF from images'),
+          ),
+        ],
+      ),
     ),
   );
 
-  Widget _pages(PdfDocument doc) {
-    final list = ListView.builder(
-      // The key keeps the scroll position when the zoom wrapper below changes.
-      key: _listKey,
-      // While a signature is selected, one-finger drags move it instead of scrolling.
-      physics: _selected != null ? const NeverScrollableScrollPhysics() : null,
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
-      itemCount: doc.pages.length,
-      itemBuilder: (context, i) {
-        final page = doc.pages[i];
-        return Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 900),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: AspectRatio(
-                aspectRatio: page.width / page.height,
-                child: LayoutBuilder(
-                  builder: (context, c) =>
-                      _pageWithSignatures(doc, i, c.biggest),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-    return Container(
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      // Pinch / ctrl+scroll zooms the pages, but only while no signature is
-      // selected: then two fingers resize the signature instead, so the
-      // zoom gesture is removed and the current zoom is just kept as is.
-      child: _selected == null
-          ? InteractiveViewer(
-              transformationController: _zoom,
-              panEnabled: false,
-              minScale: 1,
-              maxScale: 4,
-              child: list,
-            )
-          : ClipRect(
-              child: Transform(transform: _zoom.value, child: list),
-            ),
-    );
+  // ---------------------------------------------------------------------------
+  // Viewer: smooth pinch zoom, double-tap zoom, zoom buttons, scroll thumb.
+  // ---------------------------------------------------------------------------
+
+  static const _sizing = PdfViewerSizeDelegateProviderSmart(
+    minScale: 0.25,
+    maxScale: 8,
+  );
+
+  /// Zoom at which the pages fill the width of the screen ("100%").
+  double get _fitWidthZoom {
+    if (!_viewer.isReady) return 1;
+    final docW = _viewer.documentSize.width;
+    return docW <= 0 ? 1 : _viewer.viewSize.width / docW;
   }
 
-  Widget _pageWithSignatures(PdfDocument doc, int index, Size size) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapUp: (d) {
-        if (_pending != null) {
-          _placeAt(index, d.localPosition, size);
-        } else if (_selected != null) {
-          setState(() => _selected = null);
-        }
-      },
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Positioned.fill(
-            child: Material(
-              elevation: 2,
-              color: Colors.white,
-              child: PdfPageView(document: doc, pageNumber: index + 1),
-            ),
+  Future<void> _zoomTo(double zoom, {Offset? at}) async {
+    if (!_viewer.isReady) return;
+    final z = zoom.clamp(_viewer.minScale, 8.0);
+    if (at != null) {
+      await _viewer.zoomOnLocalPosition(localPosition: at, newZoom: z);
+    } else {
+      final size = _viewer.viewSize;
+      await _viewer.zoomOnLocalPosition(
+        localPosition: Offset(size.width / 2, size.height / 2),
+        newZoom: z,
+      );
+    }
+  }
+
+  Future<void> _zoomBy(double factor) => _zoomTo(_viewer.currentZoom * factor);
+
+  bool _onViewerTap(
+    BuildContext context,
+    PdfViewerController controller,
+    PdfViewerGeneralTapHandlerDetails d,
+  ) {
+    if (d.type == PdfViewerGeneralTapType.doubleTap) {
+      if (_pending != null || _selected != null) return true;
+      // Double-tap: zoom in on that spot, or back to fit width.
+      final fit = _fitWidthZoom;
+      _zoomTo(
+        controller.currentZoom < fit * 1.4 ? fit * 2.5 : fit,
+        at: d.localPosition,
+      );
+      return true;
+    }
+    if (d.type != PdfViewerGeneralTapType.tap) return false;
+    if (_pending != null) {
+      final hit = controller.getPdfPageHitTestResult(
+        d.documentPosition,
+        useDocumentLayoutCoordinates: true,
+      );
+      if (hit == null) {
+        _toast('Tap on a page where the signature should go.');
+        return true;
+      }
+      final page = hit.page;
+      // Hit offsets are in PDF points from the bottom-left corner.
+      _placeAt(
+        page.pageNumber - 1,
+        hit.offset.x / page.width,
+        1 - hit.offset.y / page.height,
+        Size(page.width, page.height),
+      );
+      return true;
+    }
+    if (_selected != null) {
+      setState(() => _selected = null);
+      return true;
+    }
+    return false;
+  }
+
+  Widget _pages(PdfDocumentRef ref) {
+    final scheme = Theme.of(context).colorScheme;
+    final editing = _selected != null;
+    return PdfViewer(
+      ref,
+      key: ObjectKey(ref),
+      controller: _viewer,
+      params: PdfViewerParams(
+        backgroundColor: scheme.surfaceContainerHighest,
+        margin: 12,
+        sizeDelegateProvider: _sizing,
+        // While a signature is selected, fingers move and resize it instead
+        // of scrolling or zooming the pages; the current zoom is kept.
+        panEnabled: !editing,
+        scaleEnabled: !editing,
+        textSelectionParams: const PdfTextSelectionParams(enabled: false),
+        onGeneralTap: _onViewerTap,
+        onPageChanged: (_) => setState(() {}),
+        onViewerReady: (_, _) => setState(() {}),
+        pageOverlaysBuilder: (context, pageRect, page) => [
+          for (final p in _placements.where(
+            (p) => p.page == page.pageNumber - 1,
+          ))
+            _placedSignature(p, pageRect.size),
+        ],
+        viewerOverlayBuilder: (context, size, handleLinkTap) => [
+          // Drag the thumb on the right to jump through long documents.
+          PdfViewerScrollThumb(
+            controller: _viewer,
+            orientation: ScrollbarOrientation.right,
+            thumbSize: const Size(44, 32),
+            thumbBuilder: (context, thumbSize, pageNumber, controller) =>
+                Container(
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: const BorderRadius.horizontal(
+                      left: Radius.circular(16),
+                    ),
+                    boxShadow: const [
+                      BoxShadow(color: Colors.black26, blurRadius: 4),
+                    ],
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    pageNumber?.toString() ?? '',
+                    style: TextStyle(
+                      color: scheme.onPrimaryContainer,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
           ),
-          for (final p in _placements.where((p) => p.page == index))
-            _placedSignature(p, size),
         ],
       ),
     );
+  }
+
+  /// Zoom out / zoom level (tap: fit width) / zoom in.
+  Widget _zoomBar() {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      elevation: 3,
+      color: scheme.surfaceContainerHigh,
+      shape: const StadiumBorder(),
+      child: ListenableBuilder(
+        listenable: _viewer,
+        builder: (context, _) {
+          final pct = _viewer.isReady
+              ? (_viewer.currentZoom / _fitWidthZoom * 100).round()
+              : 100;
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                tooltip: 'Zoom out',
+                icon: const Icon(Icons.zoom_out),
+                onPressed: () => _zoomBy(1 / 1.25),
+              ),
+              Tooltip(
+                message: 'Fit to width',
+                child: InkWell(
+                  customBorder: const StadiumBorder(),
+                  onTap: () => _zoomTo(_fitWidthZoom),
+                  child: SizedBox(
+                    width: 56,
+                    height: 40,
+                    child: Center(
+                      child: Text(
+                        '$pct%',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Zoom in',
+                icon: const Icon(Icons.zoom_in),
+                onPressed: () => _zoomBy(1.25),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// "Page 3 of 12": tap to jump to a page.
+  Widget _pageChip(PdfDocument doc) {
+    final scheme = Theme.of(context).colorScheme;
+    final current = _viewer.isReady ? (_viewer.pageNumber ?? 1) : 1;
+    return Center(
+      child: Material(
+        elevation: 2,
+        color: scheme.surfaceContainerHigh.withValues(alpha: 0.92),
+        shape: const StadiumBorder(),
+        child: InkWell(
+          customBorder: const StadiumBorder(),
+          onTap: doc.pages.length > 1 ? () => _goToPage(doc) : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            child: Text('Page $current of ${doc.pages.length}'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _goToPage(PdfDocument doc) async {
+    final text = TextEditingController();
+    final n = await showDialog<int>(
+      context: context,
+      builder: (c) {
+        void go() => Navigator.pop(c, int.tryParse(text.text.trim()));
+        return AlertDialog(
+          title: const Text('Go to page'),
+          content: TextField(
+            controller: text,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            onSubmitted: (_) => go(),
+            decoration: InputDecoration(
+              labelText: 'Page (1 to ${doc.pages.length})',
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(onPressed: go, child: const Text('Go')),
+          ],
+        );
+      },
+    );
+    if (n == null || !_viewer.isReady) return;
+    await _viewer.goToPage(pageNumber: n.clamp(1, doc.pages.length));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Conversions
+  // ---------------------------------------------------------------------------
+
+  Future<void> _imagesToPdf() async {
+    final files = await FilePicker.pickFiles(type: FileType.image);
+    if (files.isEmpty || !mounted) return;
+    final picked = <PickedImage>[];
+    for (final f in files) {
+      picked.add(PickedImage(f.name, await f.readAsBytes()));
+    }
+    if (!mounted) return;
+    final result =
+        await showModalBottomSheet<(List<PickedImage>, ImagePageSize)>(
+          context: context,
+          isScrollControlled: true,
+          showDragHandle: true,
+          builder: (_) => ImagesToPdfSheet(images: picked),
+        );
+    if (result == null) return;
+    final (images, pageSize) = result;
+    setState(() {
+      _busy = true;
+      _progress = 0;
+    });
+    try {
+      final pdf = await imagesToPdf(
+        [for (final i in images) i.bytes],
+        pageSize,
+        onProgress: (done) {
+          if (mounted) setState(() => _progress = done / images.length);
+        },
+      );
+      final now = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      final name =
+          'Images_${now.year}${two(now.month)}${two(now.day)}_${two(now.hour)}${two(now.minute)}.pdf';
+      setState(() {
+        _busy = false;
+        _progress = null;
+      });
+      await _loadPdf(pdf, name);
+      if (_fileName == name) {
+        _toast(
+          'Made a ${images.length}-page PDF. Tap Save or Share to keep it.',
+        );
+      }
+    } on FormatException {
+      _toast(
+        'One of the pictures could not be read. JPG, PNG, WEBP, GIF, BMP and TIFF work.',
+      );
+    } catch (e) {
+      _toast('Could not make the PDF: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progress = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _pdfToImages() async {
+    if (_doc == null) {
+      await _openPdf();
+      if (_doc == null || !mounted) return;
+    }
+    final bytes = _pdfBytes!;
+    final options = await showModalBottomSheet<PdfToImagesOptions>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => PdfToImagesSheet(
+        pageCount: _doc!.pages.length,
+        hasSignatures: _placements.isNotEmpty,
+      ),
+    );
+    if (options == null || !mounted) return;
+    String? folder;
+    if (!options.share && !Platform.isAndroid) {
+      final dir = await FilePicker.pickDirectory(
+        dialogTitle: 'Choose a folder for the pictures',
+      );
+      if (dir == null) return;
+      folder = dir.toFilePath();
+    }
+    setState(() {
+      _selected = null;
+      _busy = true;
+      _progress = 0;
+    });
+    final base = _outName.substring(0, _outName.length - 4);
+    final shared = <XFile>[];
+    var count = 0;
+    String where = '';
+    try {
+      // Signatures placed but not saved yet are included in the pictures.
+      final source = _placements.isEmpty
+          ? bytes
+          : await exportPdf(
+              bytes,
+              _placements,
+              Compression.none,
+              password: _password,
+            );
+      final tmp = options.share ? await getTemporaryDirectory() : null;
+      await pdfToImages(
+        source,
+        baseName: base,
+        format: options.format,
+        quality: options.quality,
+        password: _password,
+        onPage: (image, i, total) async {
+          if (tmp != null) {
+            final f = File('${tmp.path}${Platform.pathSeparator}${image.name}');
+            await f.writeAsBytes(image.bytes, flush: true);
+            shared.add(XFile(f.path, mimeType: image.mime, name: image.name));
+          } else {
+            where = await ImageSaver.save(image, folder: folder);
+          }
+          count++;
+          if (mounted) setState(() => _progress = (i + 1) / total);
+        },
+      );
+      if (options.share) {
+        await SharePlus.instance.share(
+          ShareParams(files: shared, subject: '$base pictures'),
+        );
+      } else {
+        _toast(
+          'Saved $count ${count == 1 ? 'picture' : 'pictures'} to $where.',
+        );
+      }
+    } catch (e) {
+      _toast(
+        count == 0 && Platform.isAndroid && !options.share
+            ? 'Could not save to the gallery ($e). Try Share instead.'
+            : 'Could not convert: $e',
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progress = null;
+        });
+      }
+    }
   }
 
   static const double _minW = 0.12;

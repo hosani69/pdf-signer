@@ -1,9 +1,12 @@
 package com.psfsigner.pdf_signer
 
 import android.content.ActivityNotFoundException
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
@@ -34,6 +37,18 @@ class MainActivity : FlutterActivity() {
                     "openDefaultAppsSettings" -> {
                         openDefaultApps()
                         result.success(null)
+                    }
+                    "saveImage" -> {
+                        try {
+                            saveImage(
+                                call.argument<String>("name") ?: "page.jpg",
+                                call.argument<String>("mime") ?: "image/jpeg",
+                                call.argument<ByteArray>("bytes") ?: ByteArray(0),
+                            )
+                            result.success(null)
+                        } catch (e: Exception) {
+                            result.error("save_failed", e.message, null)
+                        }
                     }
                     else -> result.notImplemented()
                 }
@@ -85,6 +100,31 @@ class MainActivity : FlutterActivity() {
         }
         val last = uri.lastPathSegment?.substringAfterLast('/')
         return if (last != null && last.lowercase().endsWith(".pdf")) last else "document.pdf"
+    }
+
+    /** Saves a picture to the gallery, in Pictures/PDF Signer (Android 10 and newer). */
+    private fun saveImage(name: String, mime: String, bytes: ByteArray) {
+        if (Build.VERSION.SDK_INT < 29) {
+            throw UnsupportedOperationException("Saving to the gallery needs Android 10 or newer")
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/PDF Signer")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Could not create the picture")
+        try {
+            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ?: throw IllegalStateException("Could not write the picture")
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
     }
 
     private fun openDefaultApps() {
