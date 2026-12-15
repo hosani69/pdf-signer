@@ -102,24 +102,29 @@ class _SignerPageState extends State<SignerPage> {
     setState(() => _busy = true);
     try {
       final fingerprint = await PasswordStore.fingerprint(bytes);
-      final saved = await _passwords.read(fingerprint);
+      // Every saved password is tried before asking: the one saved for this
+      // file first, then the others, most recently used first.
+      final candidates = await _passwords.candidates(fingerprint);
+      var next = 0;
+      SavedPassword? usedEntry; // saved password being tried
       String? tried; // last password given to the PDF
-      var usedSaved = false, asked = false, remember = false;
+      var asked = false, remember = false;
       final doc = await PdfDocument.openData(
         Uint8List.fromList(bytes),
         // Unique per load, so the viewer never mixes up two files.
         sourceName: '$name#${DateTime.now().microsecondsSinceEpoch}',
-        // Called only for protected PDFs: first the saved password, then ask.
+        // Called only for protected PDFs: saved passwords first, then ask.
         passwordProvider: () async {
-          if (saved != null && !usedSaved) {
-            usedSaved = true;
-            return tried = saved;
+          if (next < candidates.length) {
+            usedEntry = candidates[next++];
+            return tried = usedEntry!.password;
           }
+          usedEntry = null;
           if (mounted) setState(() => _busy = false);
           final answer = await _askPassword(
             name,
-            wrong: tried != null,
-            savedFailed: usedSaved && !asked,
+            wrong: asked,
+            savedTried: candidates.length,
           );
           if (answer == null) return null;
           if (mounted) setState(() => _busy = true);
@@ -129,16 +134,15 @@ class _SignerPageState extends State<SignerPage> {
         },
       );
       String? note;
+      final entry = usedEntry;
       if (asked) {
         if (remember) {
           await _passwords.save(fingerprint, name, tried!);
-          note = 'Password saved. This PDF will open without asking next time.';
-        } else if (saved != null) {
-          // The saved password no longer works.
-          await _passwords.forget(fingerprint);
+          note = 'Password saved. It will be tried on every locked PDF from now on.';
         }
-      } else if (usedSaved) {
-        note = 'Unlocked with your saved password.';
+      } else if (entry != null) {
+        await _passwords.markUsed(entry);
+        note = 'Unlocked with saved password "${entry.label}".';
       }
       final old = _doc;
       setState(() {
@@ -167,7 +171,7 @@ class _SignerPageState extends State<SignerPage> {
   Future<({String password, bool remember})?> _askPassword(
     String name, {
     required bool wrong,
-    required bool savedFailed,
+    required int savedTried,
   }) {
     final text = TextEditingController();
     var remember = true;
@@ -187,6 +191,17 @@ class _SignerPageState extends State<SignerPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text('"$name" is protected. Enter its password to open it.'),
+                if (savedTried > 0 && !wrong) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    savedTried == 1
+                        ? 'Your saved password did not open it.'
+                        : 'None of your $savedTried saved passwords opened it.',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 16),
                 TextField(
                   controller: text,
@@ -196,11 +211,7 @@ class _SignerPageState extends State<SignerPage> {
                   decoration: InputDecoration(
                     labelText: 'Password',
                     border: const OutlineInputBorder(),
-                    errorText: savedFailed
-                        ? 'The saved password did not work.'
-                        : wrong
-                        ? 'Wrong password, try again.'
-                        : null,
+                    errorText: wrong ? 'Wrong password, try again.' : null,
                     suffixIcon: IconButton(
                       tooltip: hidden ? 'Show password' : 'Hide password',
                       icon: Icon(
@@ -218,7 +229,7 @@ class _SignerPageState extends State<SignerPage> {
                   controlAffinity: ListTileControlAffinity.leading,
                   title: const Text('Remember password on this device'),
                   subtitle: const Text(
-                    'Stored encrypted. Remove it any time from Saved passwords.',
+                    'Stored encrypted and tried on every locked PDF. Manage it in Password manager.',
                   ),
                 ),
               ],
@@ -453,7 +464,7 @@ class _SignerPageState extends State<SignerPage> {
                 value: 'passwords',
                 child: ListTile(
                   leading: Icon(Icons.key_outlined),
-                  title: Text('Saved passwords'),
+                  title: Text('Password manager'),
                 ),
               ),
               PopupMenuItem(

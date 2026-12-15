@@ -43,7 +43,7 @@ void main() {
       await store.save(b, 'bank.pdf', 'pässwörd "quoted"');
       expect(await store.read(a), 's3cret');
       expect(await store.read(b), 'pässwörd "quoted"');
-      expect((await store.list()).map((p) => p.fileName).toSet(), {
+      expect((await store.list()).map((p) => p.label).toSet(), {
         'contract.pdf',
         'bank.pdf',
       });
@@ -54,6 +54,40 @@ void main() {
 
       await store.forgetAll();
       expect(await store.list(), isEmpty);
+    });
+
+    test('every saved password is a candidate, this file first', () async {
+      final store = PasswordStore();
+      await store.save('file1', 'one.pdf', 'aaa');
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await store.save('file2', 'two.pdf', 'bbb');
+      expect(await store.add('Bank', 'ccc'), isTrue);
+      // Same password again: no duplicate.
+      expect(await store.add('Bank again', 'ccc'), isFalse);
+      await store.save('file3', 'three.pdf', 'aaa');
+      expect(await store.list(), hasLength(3));
+
+      // Unknown file: all three, most recently used first ('aaa' was just
+      // used again by saving it for file3).
+      final forNew = await store.candidates('unknown');
+      expect(forNew.map((p) => p.password), ['aaa', 'ccc', 'bbb']);
+
+      // The password saved for this exact file comes first.
+      final forTwo = await store.candidates('file2');
+      expect(forTwo.first.password, 'bbb');
+      expect(forTwo, hasLength(3));
+
+      // Using one moves it to the front for other files.
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await store.markUsed(forTwo.first);
+      expect((await store.candidates('unknown')).first.password, 'bbb');
+
+      // Rename and change a manual entry.
+      final bank = (await store.list()).firstWhere((p) => p.manual);
+      await store.update(bank, label: 'Bank statements', password: 'ddd');
+      final edited = (await store.list()).firstWhere((p) => p.manual);
+      expect(edited.label, 'Bank statements');
+      expect(edited.password, 'ddd');
     });
 
     test('same file contents give the same fingerprint', () async {
